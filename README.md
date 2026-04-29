@@ -1,8 +1,8 @@
 # minecraft-ondemand
 
 On-demand Minecraft Java hosting on AWS. A Route 53 DNS query wakes an ECS
-Fargate task, the task runs `itzg/minecraft-server` with Purpur, and a watchdog
-sidecar shuts the service back down after the server is idle.
+Fargate task, the task runs `itzg/minecraft-server` with Purpur, and the image's
+built-in autostop shuts Minecraft down after the server is idle.
 
 ## Architecture
 
@@ -10,15 +10,16 @@ sidecar shuts the service back down after the server is idle.
 2. Route 53 query logging writes the DNS query to CloudWatch Logs in `us-east-1`.
 3. A CloudWatch Logs subscription invokes a Lambda function.
 4. Lambda sets the ECS service desired count to `1`.
-5. ECS Fargate starts a task with two containers:
-   - `itzg/minecraft-server`, configured with `TYPE=PURPUR`
-   - watchdog sidecar, which updates the Route 53 A record and polls RCON
-6. The watchdog updates the hostname A record to the task public IP.
-7. When RCON reports zero players for the idle timeout, the watchdog announces
-   shutdown, runs `save-all flush`, sends `stop`, and sets desired count to `0`.
+5. ECS Fargate starts `itzg/minecraft-server`, configured with `TYPE=PURPUR`.
+6. An EventBridge ECS task state event invokes a lifecycle Lambda when the task
+   reaches `RUNNING`; Lambda resolves the task public IP and updates Route 53.
+7. The itzg image autostop logic monitors client connections and stops the
+   Minecraft process after the configured idle timeout.
+8. An EventBridge `STOPPED` task event invokes the lifecycle Lambda again; Lambda
+   sets ECS desired count back to `0`.
 
 The stack keeps the original low fixed-cost model: no ALB, NLB, NAT Gateway,
-EC2 instance, or always-on poller is added.
+EC2 instance, custom sidecar, or always-on poller is added.
 
 ## Requirements
 
@@ -27,7 +28,6 @@ EC2 instance, or always-on poller is added.
   - `us-east-1` for Route 53 query logging and launcher Lambda
   - the Minecraft server region, default `us-east-1`
 - A public Route 53 hosted zone for your root domain
-- Docker available for CDK to build the watchdog image asset
 - Node/npm only inside a container if you are following this repo's local setup
 
 Example containerized dependency install:
@@ -56,9 +56,7 @@ Copy `cdk/.env.sample` to `cdk/.env` and set at least `DOMAIN_NAME`.
 | `MINECRAFT_VERSION` | `1.21.8` | Explicit Minecraft version for `itzg/minecraft-server`. |
 | `PURPUR_BUILD` | `LATEST` | Purpur build or a specific build number. |
 | `MINECRAFT_MEMORY` | `2G` | Heap size passed to the Minecraft container. |
-| `RCON_PARAMETER_NAME` | `/minecraft/rcon-password` | SSM SecureString parameter for RCON. |
-| `RCON_SECRET_ARN` | empty | Optional existing Secrets Manager secret ARN for RCON instead of SSM. |
-| `MINECRAFT_IMAGE_ENV_VARS_JSON` | `{}` | Extra itzg environment variables. Core Purpur/RCON values are set by CDK. |
+| `MINECRAFT_IMAGE_ENV_VARS_JSON` | `{}` | Extra itzg environment variables. Core Purpur/autostop values are set by CDK. |
 | `SNS_EMAIL_ADDRESS` | empty | Optional startup/shutdown email notifications. |
 | `DEBUG` | `false` | Enables container log drivers with 3-day retention. |
 
@@ -75,18 +73,8 @@ docker run --rm -u "$(id -u):$(id -g)" \
   -c idleTimeoutMinutes=60
 ```
 
-Create the RCON password before deploy. The default uses SSM Parameter Store,
-which avoids adding a Secrets Manager monthly charge:
-
-```bash
-aws ssm put-parameter \
-  --name /minecraft/rcon-password \
-  --type SecureString \
-  --value 'replace-with-a-long-random-password'
-```
-
-Set `RCON_SECRET_ARN` if you prefer an existing Secrets Manager secret. RCON is
-only available inside the ECS task on port `25575`; the public security group
+RCON is not exposed or configured by this stack. The maintained image may use
+internal control paths for lifecycle features, but the public security group
 opens only TCP `25565`.
 
 ## Deploy
@@ -126,19 +114,20 @@ docker run --rm -u "$(id -u):$(id -g)" \
 The domain stack creates a delegated hosted zone for the Minecraft hostname and
 adds an NS record in the root hosted zone. The server stack creates the VPC if
 one is not supplied, EFS with an access point mounted at `/data`, ECS Fargate,
-the Purpur task definition, IAM policies, and optional SNS notification wiring.
+the Purpur task definition, EventBridge task lifecycle orchestration, IAM
+policies, and optional SNS notification wiring.
 
 ## Migration From The Old Container
 
 - World data remains on EFS and is still mounted at `/data`.
 - The Minecraft server image is now `itzg/minecraft-server`.
 - Java/Purpur is the supported runtime path; Bedrock-specific behavior was
-  removed from the CDK task definition and watchdog.
+  removed from the CDK task definition.
 - Existing custom image environment should move into
   `MINECRAFT_IMAGE_ENV_VARS_JSON`, except for EULA, type, version, memory, and
-  RCON settings, which CDK owns.
-- The old socket-count idle check is replaced by RCON `list`, so the RCON
-  password must be available from SSM Parameter Store or Secrets Manager.
+  autostop settings, which CDK owns.
+- The old custom watchdog image is removed. Route 53 public IP updates and ECS
+  scale-down now run in Lambda from ECS task state events.
 
 Before deploying over an existing world, take an EFS backup or snapshot through
 your normal AWS backup process.
@@ -147,8 +136,8 @@ your normal AWS backup process.
 
 Expected fixed costs are Route 53 hosted zones, CloudWatch log retention, and
 EFS storage. Compute cost is usage-based while the Fargate task is running. This
-stack intentionally does not add NAT Gateway, load balancers, EC2, or an
-external scheduler/poller.
+stack intentionally does not add NAT Gateway, load balancers, EC2, a custom
+watchdog image, or an external scheduler/poller.
 
 ## Backups
 
@@ -158,10 +147,11 @@ retention and schedule.
 
 ## Troubleshooting
 
-- Set `DEBUG=true` to enable Minecraft and watchdog container logs.
+- Set `DEBUG=true` to enable Minecraft container logs.
 - If the hostname wakes the server but Minecraft does not connect, wait for the
-  watchdog to update the A record and then refresh the Minecraft server list.
-- If the server never shuts down, check watchdog logs for RCON authentication or
-  parsing errors.
+  lifecycle Lambda to update the A record and then refresh the Minecraft server
+  list.
+- If the server never shuts down, check Minecraft logs for autostop messages and
+  the lifecycle Lambda logs for ECS desired count updates.
 - If `cdk destroy` fails because the watchdog updated the A record, reset or
   delete the A record and retry.

@@ -8,8 +8,9 @@ import {
   aws_ecs as ecs,
   aws_logs as logs,
   aws_sns as sns,
-  aws_secretsmanager as secretsmanager,
-  aws_ssm as ssm,
+  aws_lambda as lambda,
+  aws_events as events,
+  aws_events_targets as eventsTargets,
   RemovalPolicy,
   Arn,
   ArnFormat,
@@ -19,11 +20,13 @@ import { Construct } from 'constructs';
 import { constants } from './constants';
 import { SSMParameterReader } from './ssm-parameter-reader';
 import { StackConfig } from './types';
-import { isDockerInstalled } from './util';
 
 interface MinecraftStackProps extends StackProps {
   config: Readonly<StackConfig>;
 }
+
+const minutesToSeconds = (minutes: string): string =>
+  String(Number.parseInt(minutes, 10) * 60);
 
 export class MinecraftStack extends Stack {
   constructor(scope: Construct, id: string, props: MinecraftStackProps) {
@@ -114,24 +117,6 @@ export class MinecraftStack extends Stack {
       }
     );
 
-    const rconSecret = config.rconSecretArn
-      ? ecs.Secret.fromSecretsManager(
-          secretsmanager.Secret.fromSecretCompleteArn(
-            this,
-            'RconPassword',
-            config.rconSecretArn
-          )
-        )
-      : ecs.Secret.fromSsmParameter(
-          ssm.StringParameter.fromSecureStringParameterAttributes(
-            this,
-            'RconPasswordParameter',
-            {
-              parameterName: config.rconParameterName,
-            }
-          )
-        );
-
     const minecraftServerContainer = new ecs.ContainerDefinition(
       this,
       'ServerContainer',
@@ -154,13 +139,12 @@ export class MinecraftStack extends Stack {
           VERSION: config.minecraftVersion,
           PURPUR_BUILD: config.purpurBuild,
           MEMORY: config.minecraftMemory,
-          ENABLE_RCON: 'true',
-          RCON_PORT: '25575',
+          ENABLE_AUTOSTOP: 'TRUE',
+          AUTOSTOP_TIMEOUT_EST: minutesToSeconds(config.shutdownMinutes),
+          AUTOSTOP_TIMEOUT_INIT: minutesToSeconds(config.startupMinutes),
+          AUTOSTOP_PERIOD: '10',
         },
-        secrets: {
-          RCON_PASSWORD: rconSecret,
-        },
-        essential: false,
+        essential: true,
         stopTimeout: Duration.seconds(120),
         taskDefinition,
         logging: config.debug
@@ -230,14 +214,12 @@ export class MinecraftStack extends Stack {
       }
     ).getParameterValue();
 
-    let snsTopicArn = '';
+    let snsTopic: sns.Topic | undefined;
     /* Create SNS Topic if SNS_EMAIL is provided */
     if (config.snsEmailAddress) {
-      const snsTopic = new sns.Topic(this, 'ServerSnsTopic', {
+      snsTopic = new sns.Topic(this, 'ServerSnsTopic', {
         displayName: 'Minecraft Server Notifications',
       });
-
-      snsTopic.grantPublish(ecsTaskRole);
 
       const emailSubscription = new sns.Subscription(
         this,
@@ -248,50 +230,7 @@ export class MinecraftStack extends Stack {
           endpoint: config.snsEmailAddress,
         }
       );
-      snsTopicArn = snsTopic.topicArn;
     }
-
-    const watchdogContainer = new ecs.ContainerDefinition(
-      this,
-      'WatchDogContainer',
-      {
-        containerName: constants.WATCHDOG_SERVER_CONTAINER_NAME,
-        image: isDockerInstalled()
-          ? ecs.ContainerImage.fromAsset(
-              path.resolve(__dirname, '../../minecraft-ecsfargate-watchdog/')
-            )
-          : ecs.ContainerImage.fromRegistry(
-              'doctorray/minecraft-ecsfargate-watchdog'
-            ),
-        essential: true,
-        taskDefinition: taskDefinition,
-        environment: {
-          CLUSTER: constants.CLUSTER_NAME,
-          SERVICE: constants.SERVICE_NAME,
-          DNSZONE: hostedZoneId,
-          SERVERNAME: `${config.subdomainPart}.${config.domainName}`,
-          SNSTOPIC: snsTopicArn,
-          TWILIOFROM: config.twilio.phoneFrom,
-          TWILIOTO: config.twilio.phoneTo,
-          TWILIOAID: config.twilio.accountId,
-          TWILIOAUTH: config.twilio.authCode,
-          STARTUPMIN: config.startupMinutes,
-          SHUTDOWNMIN: config.shutdownMinutes,
-          IDLE_TIMEOUT_MINUTES: config.shutdownMinutes,
-          RCON_HOST: '127.0.0.1',
-          RCON_PORT: '25575',
-        },
-        secrets: {
-          RCON_PASSWORD: rconSecret,
-        },
-        logging: config.debug
-          ? new ecs.AwsLogDriver({
-              logRetention: logs.RetentionDays.THREE_DAYS,
-              streamPrefix: constants.WATCHDOG_SERVER_CONTAINER_NAME,
-            })
-          : undefined,
-      }
-    );
 
     const taskArnPattern = Arn.format(
       {
@@ -303,34 +242,81 @@ export class MinecraftStack extends Stack {
       this
     );
 
-    const watchdogServiceControlPolicy = new iam.Policy(
+    const lifecycleLambdaLogGroup = new logs.LogGroup(
       this,
-      'WatchdogServiceControlPolicy',
+      'LifecycleLambdaLogGroup',
       {
-        statements: [
-          new iam.PolicyStatement({
-            sid: 'AllowUpdateTargetServiceDesiredCount',
-            effect: iam.Effect.ALLOW,
-            actions: ['ecs:UpdateService'],
-            resources: [minecraftServerService.serviceArn],
-          }),
-          new iam.PolicyStatement({
-            sid: 'AllowDescribeOwnTask',
-            effect: iam.Effect.ALLOW,
-            actions: ['ecs:DescribeTasks'],
-            resources: [taskArnPattern],
-          }),
-          new iam.PolicyStatement({
-            sid: 'AllowDescribeOwnTaskNetworkInterface',
-            effect: iam.Effect.ALLOW,
-            actions: ['ec2:DescribeNetworkInterfaces'],
-            resources: ['*'],
-          }),
-        ],
+        retention: logs.RetentionDays.THREE_DAYS,
+        removalPolicy: RemovalPolicy.DESTROY,
       }
     );
 
-    watchdogServiceControlPolicy.attachToRole(ecsTaskRole);
+    const lifecycleLambda = new lambda.Function(this, 'LifecycleLambda', {
+      runtime: lambda.Runtime.PYTHON_3_13,
+      handler: 'lifecycle_function.handler',
+      timeout: Duration.seconds(60),
+      logGroup: lifecycleLambdaLogGroup,
+      code: lambda.Code.fromAsset(path.resolve(__dirname, '../../lambda')),
+      environment: {
+        CLUSTER_ARN: cluster.clusterArn,
+        CLUSTER_NAME: constants.CLUSTER_NAME,
+        SERVICE_NAME: constants.SERVICE_NAME,
+        HOSTED_ZONE_ID: hostedZoneId,
+        SERVER_NAME: `${config.subdomainPart}.${config.domainName}`,
+        SNS_TOPIC_ARN: snsTopic?.topicArn ?? '',
+      },
+    });
+
+    lifecycleLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowDescribeTargetTasks',
+        actions: ['ecs:DescribeTasks'],
+        resources: [taskArnPattern],
+      })
+    );
+    lifecycleLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowStopTargetService',
+        actions: ['ecs:UpdateService'],
+        resources: [minecraftServerService.serviceArn],
+      })
+    );
+    lifecycleLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowDescribeTaskNetworkInterface',
+        actions: ['ec2:DescribeNetworkInterfaces'],
+        resources: ['*'],
+      })
+    );
+    lifecycleLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowEditTargetRecordSet',
+        actions: ['route53:ChangeResourceRecordSets'],
+        resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
+        conditions: {
+          'ForAllValues:StringEquals': {
+            'route53:ChangeResourceRecordSetsNormalizedRecordNames': [
+              `${config.subdomainPart}.${config.domainName}`.toLowerCase(),
+            ],
+            'route53:ChangeResourceRecordSetsRecordTypes': ['A'],
+          },
+        },
+      })
+    );
+    snsTopic?.grantPublish(lifecycleLambda);
+
+    new events.Rule(this, 'EcsTaskLifecycleRule', {
+      eventPattern: {
+        source: ['aws.ecs'],
+        detailType: ['ECS Task State Change'],
+        detail: {
+          clusterArn: [cluster.clusterArn],
+          group: [`service:${constants.SERVICE_NAME}`],
+          lastStatus: ['RUNNING', 'STOPPED'],
+        },
+      },
+      targets: [new eventsTargets.LambdaFunction(lifecycleLambda)],
+    });
 
     const launcherServiceControlPolicy = new iam.Policy(
       this,
@@ -365,35 +351,5 @@ export class MinecraftStack extends Stack {
     );
     launcherServiceControlPolicy.attachToRole(launcherLambdaRole);
 
-    /**
-     * This policy gives permission to our ECS task to update the A record
-     * associated with our minecraft server. Retrieve the hosted zone identifier
-     * from Route 53 and place it in the Resource line within this policy.
-     */
-    const iamRoute53Policy = new iam.Policy(this, 'IamRoute53Policy', {
-      statements: [
-        new iam.PolicyStatement({
-          sid: 'AllowEditRecordSets',
-          effect: iam.Effect.ALLOW,
-          actions: ['route53:ChangeResourceRecordSets'],
-          resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
-          conditions: {
-            'ForAllValues:StringEquals': {
-              'route53:ChangeResourceRecordSetsNormalizedRecordNames': [
-                `${config.subdomainPart}.${config.domainName}`.toLowerCase(),
-              ],
-              'route53:ChangeResourceRecordSetsRecordTypes': ['A'],
-            },
-          },
-        }),
-        new iam.PolicyStatement({
-          sid: 'AllowReadHostedZoneRecords',
-          effect: iam.Effect.ALLOW,
-          actions: ['route53:GetHostedZone', 'route53:ListResourceRecordSets'],
-          resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
-        }),
-      ],
-    });
-    iamRoute53Policy.attachToRole(ecsTaskRole);
   }
 }

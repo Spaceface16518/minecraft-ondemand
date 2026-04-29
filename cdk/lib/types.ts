@@ -1,28 +1,3 @@
-interface TwilioConfig {
-  /**
-   * Your twilio phone number.
-   *
-   * @example
-   * `+1XXXYYYZZZZ`
-   */
-  phoneFrom: string;
-  /**
-   * Phone number to receive text notifications at.
-   *
-   * @example
-   * `+1XXXYYYZZZZ`
-   */
-  phoneTo: string;
-  /**
-   * Twilio account ID
-   */
-  accountId: string;
-  /**
-   * Twilio auth code
-   */
-  authCode: string;
-}
-
 export type MinecraftImageEnv = Record<string, string>;
 
 export interface StackConfig {
@@ -77,27 +52,13 @@ export interface StackConfig {
    */
   minecraftMemory: string;
   /**
-   * Optional ARN of an existing Secrets Manager secret containing the RCON
-   * password.
-   */
-  rconSecretArn: string;
-  /**
-   * SSM SecureString parameter containing the RCON password. Used when
-   * rconSecretArn is not set.
-   *
-   * @default "/minecraft/rcon-password"
-   */
-  rconParameterName: string;
-  /**
    * Sets the preference for Fargate Spot.
    *
    * If you leave it 'false', your tasks will launch under the FARGATE strategy
    * which currently will run about 5 cents per hour. You can switch it to true
    * to enable FARGATE_SPOT, and pay 1.5 cents per hour. While this is cheaper,
    * technically AWS can terminate your instance at any time if they need the
-   * capacity. The watchdog is designed to intercept this termination command
-   * and shut down safely, so it's fine to use Spot to save a few pennies, at
-   * the extremely low risk of game interruption.
+   * capacity.
    *
    * @default false
    */
@@ -145,9 +106,8 @@ export interface StackConfig {
    *
    * If this value is specified, an SNS topic is created and you will receive
    * email notifications each time the minecraft server is launched and ready.
-   */
+  */
   snsEmailAddress: string;
-  twilio: TwilioConfig;
   /**
    * Additional environment variables to be passed to the
    * [Minecraft Docker Server](https://github.com/itzg/docker-minecraft-server/blob/master/README.md)
@@ -161,7 +121,6 @@ export interface StackConfig {
    *
    * This will enable the following:
    * - CloudWatch Logs for the `minecraft-server` ECS Container
-   * - CloudWatch Logs for the `minecraft-ecsfargate-watchdog` ECS Container
    */
   debug: boolean;
 }

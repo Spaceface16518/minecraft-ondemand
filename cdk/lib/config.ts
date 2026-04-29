@@ -62,19 +62,6 @@ export const resolveConfig = (app: App): StackConfig => ({
   ),
   purpurBuild: contextOrEnv(app, 'purpurBuild', 'PURPUR_BUILD', 'LATEST'),
   minecraftMemory: contextOrEnv(app, 'minecraftMemory', 'MINECRAFT_MEMORY', '2G'),
-  rconSecretArn: contextOrEnv(app, 'rconSecretArn', 'RCON_SECRET_ARN'),
-  rconParameterName: contextOrEnv(
-    app,
-    'rconParameterName',
-    'RCON_PARAMETER_NAME',
-    '/minecraft/rcon-password'
-  ),
   snsEmailAddress: process.env.SNS_EMAIL_ADDRESS || '',
-  twilio: {
-    phoneFrom: process.env.TWILIO_PHONE_FROM || '',
-    phoneTo: process.env.TWILIO_PHONE_TO || '',
-    accountId: process.env.TWILIO_ACCOUNT_ID || '',
-    authCode: process.env.TWILIO_AUTH_CODE || '',
-  },
   debug: stringAsBoolean(process.env.DEBUG) || false,
 });
