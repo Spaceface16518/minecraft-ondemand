@@ -17,6 +17,8 @@ built-in autostop shuts Minecraft down after the server is idle.
    Minecraft process after the configured idle timeout.
 8. An EventBridge `STOPPED` task event invokes the lifecycle Lambda again; Lambda
    sets ECS desired count back to `0`.
+9. A separate archive Lambda mounts EFS and streams `/data` to S3 as a
+   compressed tar archive when the Minecraft container exits cleanly.
 
 The stack keeps the original low fixed-cost model: no ALB, NLB, NAT Gateway,
 EC2 instance, custom sidecar, or always-on poller is added.
@@ -56,6 +58,7 @@ Copy `cdk/.env.sample` to `cdk/.env` and set at least `DOMAIN_NAME`.
 | `MINECRAFT_VERSION` | `1.21.8` | Explicit Minecraft version for `itzg/minecraft-server`. |
 | `PURPUR_BUILD` | `LATEST` | Purpur build or a specific build number. |
 | `MINECRAFT_MEMORY` | `2G` | Heap size passed to the Minecraft container. |
+| `ARCHIVE_RETENTION_DAYS` | `30` | Number of days to retain clean shutdown EFS archives in S3. |
 | `MINECRAFT_IMAGE_ENV_VARS_JSON` | `{}` | Extra itzg environment variables. Core Purpur/autostop values are set by CDK. |
 | `SNS_EMAIL_ADDRESS` | empty | Optional startup/shutdown email notifications. |
 | `DEBUG` | `false` | Enables container log drivers with 3-day retention. |
@@ -114,8 +117,26 @@ docker run --rm -u "$(id -u):$(id -g)" \
 The domain stack creates a delegated hosted zone for the Minecraft hostname and
 adds an NS record in the root hosted zone. The server stack creates the VPC if
 one is not supplied, EFS with an access point mounted at `/data`, ECS Fargate,
-the Purpur task definition, EventBridge task lifecycle orchestration, IAM
-policies, and optional SNS notification wiring.
+the Purpur task definition, EventBridge task lifecycle orchestration, an S3
+shutdown archive bucket, IAM policies, and optional SNS notification wiring.
+
+## Shutdown Archives
+
+After an ECS task reaches `STOPPED`, the archive Lambda checks the
+`minecraft-server` container exit code. If it is `0`, Lambda mounts the EFS
+access point and streams `/data` into:
+
+```text
+s3://<shutdown-archive-bucket>/shutdown-archives/<timestamp>-minecraft-server-<task-id>.tar.gz
+```
+
+Crash exits are skipped so a failed startup does not overwrite the last clean
+rollback point. The archive bucket is retained if the stack is deleted, and
+archives expire after `ARCHIVE_RETENTION_DAYS`.
+
+This is intentionally simpler than AWS Backup. It is good for rollback before
+trying a newer Minecraft/Purpur version, but Lambda still has a 15-minute limit.
+Very large worlds may need AWS Backup or DataSync instead.
 
 ## Migration From The Old Container
 
@@ -134,16 +155,18 @@ your normal AWS backup process.
 
 ## Cost Notes
 
-Expected fixed costs are Route 53 hosted zones, CloudWatch log retention, and
-EFS storage. Compute cost is usage-based while the Fargate task is running. This
-stack intentionally does not add NAT Gateway, load balancers, EC2, a custom
-watchdog image, or an external scheduler/poller.
+Expected fixed costs are Route 53 hosted zones, CloudWatch log retention, EFS
+storage, and S3 archive storage. Compute cost is usage-based while the Fargate
+task or shutdown archive Lambda is running. This stack intentionally does not add
+NAT Gateway, load balancers, EC2, a custom watchdog image, or an external
+scheduler/poller. The S3 gateway VPC endpoint has no hourly charge.
 
-## Backups
+## Restore Notes
 
-The stack keeps EFS with `RemovalPolicy.SNAPSHOT`, but it does not add a full
-AWS Backup plan yet. TODO: add optional AWS Backup for EFS with configurable
-retention and schedule.
+To roll back, download or copy the desired archive from S3, restore its `data/`
+contents into the EFS access point, set `MINECRAFT_VERSION` back to the known
+compatible version, and redeploy/start the service. Do this while the ECS service
+desired count is `0`.
 
 ## Troubleshooting
 

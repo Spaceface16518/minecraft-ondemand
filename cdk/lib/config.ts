@@ -62,6 +62,12 @@ export const resolveConfig = (app: App): StackConfig => ({
   ),
   purpurBuild: contextOrEnv(app, 'purpurBuild', 'PURPUR_BUILD', 'LATEST'),
   minecraftMemory: contextOrEnv(app, 'minecraftMemory', 'MINECRAFT_MEMORY', '2G'),
+  archiveRetentionDays: +contextOrEnv(
+    app,
+    'archiveRetentionDays',
+    'ARCHIVE_RETENTION_DAYS',
+    '30'
+  ),
   snsEmailAddress: process.env.SNS_EMAIL_ADDRESS || '',
   debug: stringAsBoolean(process.env.DEBUG) || false,
 });

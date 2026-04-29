@@ -11,6 +11,7 @@ import {
   aws_lambda as lambda,
   aws_events as events,
   aws_events_targets as eventsTargets,
+  aws_s3 as s3,
   RemovalPolicy,
   Arn,
   ArnFormat,
@@ -44,6 +45,10 @@ export class MinecraftStack extends Stack {
     const fileSystem = new efs.FileSystem(this, 'FileSystem', {
       vpc,
       removalPolicy: RemovalPolicy.SNAPSHOT,
+    });
+
+    vpc.addGatewayEndpoint('S3Endpoint', {
+      service: ec2.GatewayVpcEndpointAwsService.S3,
     });
 
     const accessPoint = new efs.AccessPoint(this, 'AccessPoint', {
@@ -305,17 +310,105 @@ export class MinecraftStack extends Stack {
     );
     snsTopic?.grantPublish(lifecycleLambda);
 
+    const shutdownArchiveBucket = new s3.Bucket(this, 'ShutdownArchiveBucket', {
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+      lifecycleRules: [
+        {
+          expiration: Duration.days(config.archiveRetentionDays),
+        },
+      ],
+    });
+
+    const archiveLambdaSecurityGroup = new ec2.SecurityGroup(
+      this,
+      'ArchiveLambdaSecurityGroup',
+      {
+        vpc,
+        description: 'Security group for EFS shutdown archive Lambda',
+      }
+    );
+
+    const archiveLambdaLogGroup = new logs.LogGroup(
+      this,
+      'ArchiveLambdaLogGroup',
+      {
+        retention: logs.RetentionDays.THREE_DAYS,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }
+    );
+
+    const archiveLambda = new lambda.Function(this, 'ArchiveLambda', {
+      runtime: lambda.Runtime.PYTHON_3_13,
+      handler: 'archive_function.handler',
+      timeout: Duration.minutes(15),
+      memorySize: 1024,
+      vpc,
+      securityGroups: [archiveLambdaSecurityGroup],
+      filesystem: lambda.FileSystem.fromEfsAccessPoint(
+        accessPoint,
+        '/mnt/minecraft'
+      ),
+      logGroup: archiveLambdaLogGroup,
+      code: lambda.Code.fromAsset(path.resolve(__dirname, '../../lambda')),
+      environment: {
+        ARCHIVE_BUCKET: shutdownArchiveBucket.bucketName,
+        ARCHIVE_PREFIX: 'shutdown-archives',
+        CLUSTER_ARN: cluster.clusterArn,
+        SERVER_CONTAINER_NAME: constants.MC_SERVER_CONTAINER_NAME,
+        SERVICE_NAME: constants.SERVICE_NAME,
+      },
+    });
+
+    fileSystem.connections.allowDefaultPortFrom(archiveLambda);
+    archiveLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowReadMinecraftEfsAccessPoint',
+        actions: [
+          'elasticfilesystem:ClientMount',
+          'elasticfilesystem:DescribeFileSystems',
+        ],
+        resources: [fileSystem.fileSystemArn],
+        conditions: {
+          StringEquals: {
+            'elasticfilesystem:AccessPointArn': accessPoint.accessPointArn,
+          },
+        },
+      })
+    );
+    shutdownArchiveBucket.grantPut(archiveLambda);
+
+    const lifecycleEventPattern = {
+      source: ['aws.ecs'],
+      detailType: ['ECS Task State Change'],
+      detail: {
+        clusterArn: [cluster.clusterArn],
+        group: [`service:${constants.SERVICE_NAME}`],
+      },
+    };
+
     new events.Rule(this, 'EcsTaskLifecycleRule', {
       eventPattern: {
-        source: ['aws.ecs'],
-        detailType: ['ECS Task State Change'],
+        ...lifecycleEventPattern,
         detail: {
-          clusterArn: [cluster.clusterArn],
-          group: [`service:${constants.SERVICE_NAME}`],
+          ...lifecycleEventPattern.detail,
           lastStatus: ['RUNNING', 'STOPPED'],
         },
       },
       targets: [new eventsTargets.LambdaFunction(lifecycleLambda)],
+    });
+
+    new events.Rule(this, 'EcsStoppedArchiveRule', {
+      eventPattern: {
+        ...lifecycleEventPattern,
+        detail: {
+          ...lifecycleEventPattern.detail,
+          lastStatus: ['STOPPED'],
+        },
+      },
+      targets: [new eventsTargets.LambdaFunction(archiveLambda)],
     });
 
     const launcherServiceControlPolicy = new iam.Policy(

@@ -52,6 +52,12 @@ export interface StackConfig {
    */
   minecraftMemory: string;
   /**
+   * Number of days to retain shutdown archives in S3.
+   *
+   * @default 30
+   */
+  archiveRetentionDays: number;
+  /**
    * Sets the preference for Fargate Spot.
    *
    * If you leave it 'false', your tasks will launch under the FARGATE strategy
@@ -106,7 +112,7 @@ export interface StackConfig {
    *
    * If this value is specified, an SNS topic is created and you will receive
    * email notifications each time the minecraft server is launched and ready.
-  */
+   */
   snsEmailAddress: string;
   /**
    * Additional environment variables to be passed to the
