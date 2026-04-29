@@ -8,7 +8,7 @@ import { resolveConfig } from '../lib/config';
 
 const app = new cdk.App();
 
-const config = resolveConfig();
+const config = resolveConfig(app);
 
 if (!config.domainName) {
   throw new Error('Missing required `DOMAIN_NAME` in .env file, please rename\

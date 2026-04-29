@@ -1,5 +1,6 @@
 import * as dotenv from 'dotenv';
 import * as path from 'path';
+import { App } from 'aws-cdk-lib';
 import { MinecraftImageEnv, StackConfig } from './types';
 import { stringAsBoolean } from './util';
 
@@ -7,6 +8,10 @@ dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 const resolveMinecraftEnvVars = (json = ''): MinecraftImageEnv => {
   const defaults = { EULA: 'TRUE' };
+  if (!json) {
+    return defaults;
+  }
+
   try {
     return {
       ...defaults,
@@ -21,13 +26,26 @@ const resolveMinecraftEnvVars = (json = ''): MinecraftImageEnv => {
   }
 };
 
-export const resolveConfig = (): StackConfig => ({
+const contextOrEnv = (
+  app: App,
+  contextKey: string,
+  envKey: string,
+  defaultValue = ''
+): string =>
+  app.node.tryGetContext(contextKey) ??
+  process.env[envKey] ??
+  defaultValue;
+
+export const resolveConfig = (app: App): StackConfig => ({
   domainName: process.env.DOMAIN_NAME || '',
   subdomainPart: process.env.SUBDOMAIN_PART || 'minecraft',
   serverRegion: process.env.SERVER_REGION || 'us-east-1',
-  minecraftEdition:
-    process.env.MINECRAFT_EDITION === 'bedrock' ? 'bedrock' : 'java',
-  shutdownMinutes: process.env.SHUTDOWN_MINUTES || '20',
+  shutdownMinutes: contextOrEnv(
+    app,
+    'idleTimeoutMinutes',
+    'IDLE_TIMEOUT_MINUTES',
+    process.env.SHUTDOWN_MINUTES || '60'
+  ),
   startupMinutes: process.env.STARTUP_MINUTES || '10',
   useFargateSpot: stringAsBoolean(process.env.USE_FARGATE_SPOT) || false,
   taskCpu: +(process.env.TASK_CPU || 1024),
@@ -35,6 +53,21 @@ export const resolveConfig = (): StackConfig => ({
   vpcId: process.env.VPC_ID || '',
   minecraftImageEnv: resolveMinecraftEnvVars(
     process.env.MINECRAFT_IMAGE_ENV_VARS_JSON
+  ),
+  minecraftVersion: contextOrEnv(
+    app,
+    'minecraftVersion',
+    'MINECRAFT_VERSION',
+    '1.21.8'
+  ),
+  purpurBuild: contextOrEnv(app, 'purpurBuild', 'PURPUR_BUILD', 'LATEST'),
+  minecraftMemory: contextOrEnv(app, 'minecraftMemory', 'MINECRAFT_MEMORY', '2G'),
+  rconSecretArn: contextOrEnv(app, 'rconSecretArn', 'RCON_SECRET_ARN'),
+  rconParameterName: contextOrEnv(
+    app,
+    'rconParameterName',
+    'RCON_PARAMETER_NAME',
+    '/minecraft/rcon-password'
   ),
   snsEmailAddress: process.env.SNS_EMAIL_ADDRESS || '',
   twilio: {

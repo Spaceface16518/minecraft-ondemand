@@ -3,9 +3,12 @@
 
 FROM amazon/aws-cli
 
-RUN yum install -y net-tools jq nmap-ncat && \
+RUN yum install -y jq python3 && \
     yum clean all
 
-COPY ./watchdog.sh .
+COPY ./watchdog.sh /watchdog/watchdog.sh
+COPY ./rcon.py /watchdog/rcon.py
 
-ENTRYPOINT ["./watchdog.sh"]
+RUN chmod +x /watchdog/watchdog.sh /watchdog/rcon.py
+
+ENTRYPOINT ["/watchdog/watchdog.sh"]

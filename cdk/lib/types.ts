@@ -1,6 +1,3 @@
-import type { Protocol } from 'aws-cdk-lib/aws-ecs';
-import type { Port } from 'aws-cdk-lib/aws-ec2';
-
 interface TwilioConfig {
   /**
    * Your twilio phone number.
@@ -28,8 +25,6 @@ interface TwilioConfig {
 
 export type MinecraftImageEnv = Record<string, string>;
 
-export type MinecraftEdition = 'java' | 'bedrock';
-
 export interface StackConfig {
   /**
    * **Required**. Domain name of existing Route53 Hosted Zone
@@ -51,24 +46,48 @@ export interface StackConfig {
    */
   serverRegion: string;
   /**
-   * Edition of Minecraft server to run. Accepted values are are `java` or `bedrock` for [Minecraft Java Docker] or
-   * [Minecraft Bedrock Docker], respectively.
-   *
-   * @default "java"
-   */
-  minecraftEdition: MinecraftEdition;
-  /**
    * Number of minutes to wait for a connection after starting before terminating (optional, default 10)
    *
    * @default "10"
    */
   startupMinutes: string;
   /**
-   * Number of minutes to wait after the last client disconnects before terminating (optional, default 20)
+   * Number of minutes to wait after the last client disconnects before terminating.
    *
-   * @default "20"
+   * @default "60"
    */
   shutdownMinutes: string;
+  /**
+   * Minecraft version passed to itzg/minecraft-server. Keep this pinned rather
+   * than relying on latest so server upgrades are intentional.
+   *
+   * @default "1.21.8"
+   */
+  minecraftVersion: string;
+  /**
+   * Purpur build passed to itzg/minecraft-server.
+   *
+   * @default "LATEST"
+   */
+  purpurBuild: string;
+  /**
+   * Heap size passed to itzg/minecraft-server as MEMORY.
+   *
+   * @default "2G"
+   */
+  minecraftMemory: string;
+  /**
+   * Optional ARN of an existing Secrets Manager secret containing the RCON
+   * password.
+   */
+  rconSecretArn: string;
+  /**
+   * SSM SecureString parameter containing the RCON password. Used when
+   * rconSecretArn is not set.
+   *
+   * @default "/minecraft/rcon-password"
+   */
+  rconParameterName: string;
   /**
    * Sets the preference for Fargate Spot.
    *
@@ -145,25 +164,4 @@ export interface StackConfig {
    * - CloudWatch Logs for the `minecraft-ecsfargate-watchdog` ECS Container
    */
   debug: boolean;
-}
-
-export interface MinecraftEditionConfig {
-  /**
-   * Name of the docker image to pull for the Minecraft server
-   *
-   * @example 'itzg/minecraft-server'
-   */
-  image: string;
-  /**
-   * Port number to run the Minecraft server on
-   */
-  port: number;
-  /**
-   * Protocol for the Minecraft server
-   */
-  protocol: Protocol;
-  /**
-   * The ingress rule port to be used for the service security group
-   */
-  ingressRulePort: Port;
 }

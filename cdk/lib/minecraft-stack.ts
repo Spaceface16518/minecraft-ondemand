@@ -8,15 +8,18 @@ import {
   aws_ecs as ecs,
   aws_logs as logs,
   aws_sns as sns,
+  aws_secretsmanager as secretsmanager,
+  aws_ssm as ssm,
   RemovalPolicy,
   Arn,
   ArnFormat,
+  Duration,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import { constants } from './constants';
 import { SSMParameterReader } from './ssm-parameter-reader';
 import { StackConfig } from './types';
-import { getMinecraftServerConfig, isDockerInstalled } from './util';
+import { isDockerInstalled } from './util';
 
 interface MinecraftStackProps extends StackProps {
   config: Readonly<StackConfig>;
@@ -84,7 +87,7 @@ export class MinecraftStack extends Stack {
     const cluster = new ecs.Cluster(this, 'Cluster', {
       clusterName: constants.CLUSTER_NAME,
       vpc,
-      containerInsights: true, // TODO: Add config for container insights
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
       enableFargateCapacityProviders: true,
     });
 
@@ -111,25 +114,54 @@ export class MinecraftStack extends Stack {
       }
     );
 
-    const minecraftServerConfig = getMinecraftServerConfig(
-      config.minecraftEdition
-    );
+    const rconSecret = config.rconSecretArn
+      ? ecs.Secret.fromSecretsManager(
+          secretsmanager.Secret.fromSecretCompleteArn(
+            this,
+            'RconPassword',
+            config.rconSecretArn
+          )
+        )
+      : ecs.Secret.fromSsmParameter(
+          ssm.StringParameter.fromSecureStringParameterAttributes(
+            this,
+            'RconPasswordParameter',
+            {
+              parameterName: config.rconParameterName,
+            }
+          )
+        );
 
     const minecraftServerContainer = new ecs.ContainerDefinition(
       this,
       'ServerContainer',
       {
         containerName: constants.MC_SERVER_CONTAINER_NAME,
-        image: ecs.ContainerImage.fromRegistry(minecraftServerConfig.image),
+        image: ecs.ContainerImage.fromRegistry(
+          constants.JAVA_EDITION_DOCKER_IMAGE
+        ),
         portMappings: [
           {
-            containerPort: minecraftServerConfig.port,
-            hostPort: minecraftServerConfig.port,
-            protocol: minecraftServerConfig.protocol,
+            containerPort: 25565,
+            hostPort: 25565,
+            protocol: ecs.Protocol.TCP,
           },
         ],
-        environment: config.minecraftImageEnv,
+        environment: {
+          ...config.minecraftImageEnv,
+          EULA: 'TRUE',
+          TYPE: 'PURPUR',
+          VERSION: config.minecraftVersion,
+          PURPUR_BUILD: config.purpurBuild,
+          MEMORY: config.minecraftMemory,
+          ENABLE_RCON: 'true',
+          RCON_PORT: '25575',
+        },
+        secrets: {
+          RCON_PASSWORD: rconSecret,
+        },
         essential: false,
+        stopTimeout: Duration.seconds(120),
         taskDefinition,
         logging: config.debug
           ? new ecs.AwsLogDriver({
@@ -157,7 +189,8 @@ export class MinecraftStack extends Stack {
 
     serviceSecurityGroup.addIngressRule(
       ec2.Peer.anyIpv4(),
-      minecraftServerConfig.ingressRulePort
+      ec2.Port.tcp(25565),
+      'Minecraft Java server'
     );
 
     const minecraftServerService = new ecs.FargateService(
@@ -175,7 +208,7 @@ export class MinecraftStack extends Stack {
           },
         ],
         taskDefinition: taskDefinition,
-        platformVersion: ecs.FargatePlatformVersion.LATEST,
+        platformVersion: ecs.FargatePlatformVersion.VERSION1_4,
         serviceName: constants.SERVICE_NAME,
         desiredCount: 0,
         assignPublicIp: true,
@@ -244,6 +277,12 @@ export class MinecraftStack extends Stack {
           TWILIOAUTH: config.twilio.authCode,
           STARTUPMIN: config.startupMinutes,
           SHUTDOWNMIN: config.shutdownMinutes,
+          IDLE_TIMEOUT_MINUTES: config.shutdownMinutes,
+          RCON_HOST: '127.0.0.1',
+          RCON_PORT: '25575',
+        },
+        secrets: {
+          RCON_PASSWORD: rconSecret,
         },
         logging: config.debug
           ? new ecs.AwsLogDriver({
@@ -254,35 +293,59 @@ export class MinecraftStack extends Stack {
       }
     );
 
-    const serviceControlPolicy = new iam.Policy(this, 'ServiceControlPolicy', {
-      statements: [
-        new iam.PolicyStatement({
-          sid: 'AllowAllOnServiceAndTask',
-          effect: iam.Effect.ALLOW,
-          actions: ['ecs:*'],
-          resources: [
-            minecraftServerService.serviceArn,
-            /* arn:aws:ecs:<region>:<account_number>:task/minecraft/* */
-            Arn.format(
-              {
-                service: 'ecs',
-                resource: 'task',
-                resourceName: `${constants.CLUSTER_NAME}/*`,
-                arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
-              },
-              this
-            ),
-          ],
-        }),
-        new iam.PolicyStatement({
-          effect: iam.Effect.ALLOW,
-          actions: ['ec2:DescribeNetworkInterfaces'],
-          resources: ['*'],
-        }),
-      ],
-    });
+    const taskArnPattern = Arn.format(
+      {
+        service: 'ecs',
+        resource: 'task',
+        resourceName: `${constants.CLUSTER_NAME}/*`,
+        arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
+      },
+      this
+    );
 
-    serviceControlPolicy.attachToRole(ecsTaskRole);
+    const watchdogServiceControlPolicy = new iam.Policy(
+      this,
+      'WatchdogServiceControlPolicy',
+      {
+        statements: [
+          new iam.PolicyStatement({
+            sid: 'AllowUpdateTargetServiceDesiredCount',
+            effect: iam.Effect.ALLOW,
+            actions: ['ecs:UpdateService'],
+            resources: [minecraftServerService.serviceArn],
+          }),
+          new iam.PolicyStatement({
+            sid: 'AllowDescribeOwnTask',
+            effect: iam.Effect.ALLOW,
+            actions: ['ecs:DescribeTasks'],
+            resources: [taskArnPattern],
+          }),
+          new iam.PolicyStatement({
+            sid: 'AllowDescribeOwnTaskNetworkInterface',
+            effect: iam.Effect.ALLOW,
+            actions: ['ec2:DescribeNetworkInterfaces'],
+            resources: ['*'],
+          }),
+        ],
+      }
+    );
+
+    watchdogServiceControlPolicy.attachToRole(ecsTaskRole);
+
+    const launcherServiceControlPolicy = new iam.Policy(
+      this,
+      'LauncherServiceControlPolicy',
+      {
+        statements: [
+          new iam.PolicyStatement({
+            sid: 'AllowStartTargetService',
+            effect: iam.Effect.ALLOW,
+            actions: ['ecs:DescribeServices', 'ecs:UpdateService'],
+            resources: [minecraftServerService.serviceArn],
+          }),
+        ],
+      }
+    );
 
     /**
      * Add service control policy to the launcher lambda from the other stack
@@ -300,7 +363,7 @@ export class MinecraftStack extends Stack {
       'LauncherLambdaRole',
       launcherLambdaRoleArn
     );
-    serviceControlPolicy.attachToRole(launcherLambdaRole);
+    launcherServiceControlPolicy.attachToRole(launcherLambdaRole);
 
     /**
      * This policy gives permission to our ECS task to update the A record
@@ -312,11 +375,21 @@ export class MinecraftStack extends Stack {
         new iam.PolicyStatement({
           sid: 'AllowEditRecordSets',
           effect: iam.Effect.ALLOW,
-          actions: [
-            'route53:GetHostedZone',
-            'route53:ChangeResourceRecordSets',
-            'route53:ListResourceRecordSets',
-          ],
+          actions: ['route53:ChangeResourceRecordSets'],
+          resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
+          conditions: {
+            'ForAllValues:StringEquals': {
+              'route53:ChangeResourceRecordSetsNormalizedRecordNames': [
+                `${config.subdomainPart}.${config.domainName}`.toLowerCase(),
+              ],
+              'route53:ChangeResourceRecordSetsRecordTypes': ['A'],
+            },
+          },
+        }),
+        new iam.PolicyStatement({
+          sid: 'AllowReadHostedZoneRecords',
+          effect: iam.Effect.ALLOW,
+          actions: ['route53:GetHostedZone', 'route53:ListResourceRecordSets'],
           resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
         }),
       ],
